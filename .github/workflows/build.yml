@@ -1,4 +1,4 @@
-name: .github/workflows/build.yml
+name: ilha
 
 on:
   push:
