@@ -1,4 +1,4 @@
-name: Build Ilha APK
+name: Build Ilha APK.github/workflows/
 
 on:
   push:
