@@ -1,0 +1,572 @@
+name: Build Ilha APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Criar os arquivos do projeto
+        run: |
+          mkdir -p app app/src/main app/src/main/java/com/example/ilha app/src/main/res/drawable
+          cat > settings.gradle <<'ILHA_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = 'Ilha'
+          include ':app'
+          ILHA_EOF
+          cat > build.gradle <<'ILHA_EOF'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+              id 'org.jetbrains.kotlin.android' version '2.0.21' apply false
+          }
+          ILHA_EOF
+          cat > gradle.properties <<'ILHA_EOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          ILHA_EOF
+          cat > app/build.gradle <<'ILHA_EOF'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+
+          android {
+              namespace 'com.example.ilha'
+              compileSdk 35
+              buildToolsVersion '35.0.0'
+
+              defaultConfig {
+                  applicationId 'com.example.ilha'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
+          }
+          ILHA_EOF
+          cat > app/src/main/res/drawable/ilha_icon.xml <<'ILHA_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#000000"
+                  android:pathData="M0,0h108v108h-108z" />
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M30,44h48a10,10 0 0 1 0,20h-48a10,10 0 0 1 0,-20z" />
+          </vector>
+          ILHA_EOF
+          cat > app/src/main/AndroidManifest.xml <<'ILHA_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <!-- Desenhar a ilha por cima de outros apps -->
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <!-- Carregar o ícone dos apps que enviam notificações -->
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+
+              <application
+                  android:icon="@drawable/ilha_icon"
+                  android:label="Ilha"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <!-- Serviço que recebe as notificações do sistema -->
+                  <service
+                      android:name=".IslandService"
+                      android:exported="true"
+                      android:label="Ilha"
+                      android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.service.notification.NotificationListenerService" />
+                      </intent-filter>
+                  </service>
+
+              </application>
+          </manifest>
+          ILHA_EOF
+          cat > app/src/main/java/com/example/ilha/IslandService.kt <<'ILHA_EOF'
+          package com.example.ilha
+
+          import android.app.ActivityOptions
+          import android.app.Notification
+          import android.app.PendingIntent
+          import android.graphics.drawable.Drawable
+          import android.os.Build
+          import android.service.notification.NotificationListenerService
+          import android.service.notification.StatusBarNotification
+
+          /**
+           * Recebe as notificações de todos os apps e manda para a ilha.
+           * O sistema liga este serviço sozinho depois que você dá a permissão de acesso às notificações.
+           */
+          class IslandService : NotificationListenerService() {
+
+              override fun onNotificationPosted(sbn: StatusBarNotification) {
+                  val n = sbn.notification
+                  val extras = n.extras
+
+                  // Ignora: o próprio app, resumos de grupo, notificações fixas
+                  // (música, chamadas, downloads...) e o modo "Não perturbe"
+                  if (sbn.packageName == packageName) return
+                  if ((n.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+                  if ((n.flags and Notification.FLAG_ONGOING_EVENT) != 0) return
+                  if (extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0) > 0) return
+                  if (currentInterruptionFilter > INTERRUPTION_FILTER_ALL) return
+
+                  val rawTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
+                  val text = (extras.getCharSequence(Notification.EXTRA_TEXT)
+                      ?: extras.getCharSequence(Notification.EXTRA_BIG_TEXT))?.toString()
+                  if (rawTitle.isNullOrBlank() && text.isNullOrBlank()) return
+
+                  val title = if (rawTitle.isNullOrBlank()) appName(sbn.packageName) else rawTitle
+
+                  // Foto da notificação (ex.: foto do contato) ou o ícone do app
+                  val icon: Drawable? = try {
+                      n.getLargeIcon()?.loadDrawable(this)
+                          ?: packageManager.getApplicationIcon(sbn.packageName)
+                  } catch (e: Exception) {
+                      null
+                  }
+
+                  val intent = n.contentIntent
+                  IslandOverlay.get(this).show(title, text, icon) {
+                      intent?.let { openNotification(it) }
+                  }
+              }
+
+              private fun appName(pkg: String): String = try {
+                  packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
+              } catch (e: Exception) {
+                  pkg
+              }
+
+              private fun openNotification(pi: PendingIntent) {
+                  try {
+                      val options = if (Build.VERSION.SDK_INT >= 34) {
+                          ActivityOptions.makeBasic()
+                              .setPendingIntentBackgroundActivityStartMode(
+                                  ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                              )
+                              .toBundle()
+                      } else {
+                          null
+                      }
+                      pi.send(this, 0, null, null, null, null, options)
+                  } catch (e: Exception) {
+                      // a notificação pode ter expirado
+                  }
+              }
+          }
+          ILHA_EOF
+          cat > app/src/main/java/com/example/ilha/MainActivity.kt <<'ILHA_EOF'
+          package com.example.ilha
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.graphics.Typeface
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.View
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import android.widget.Toast
+
+          /** Tela de configuração: permissões, ajustes e botão de teste. */
+          class MainActivity : Activity() {
+
+              private lateinit var status: TextView
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(24), dp(64), dp(24), dp(48))
+                  }
+
+                  root.addView(TextView(this).apply {
+                      text = "Ilha"
+                      textSize = 32f
+                      setTypeface(null, Typeface.BOLD)
+                  })
+                  root.addView(TextView(this).apply {
+                      text = "Suas notificações em uma Dynamic Island no topo da tela."
+                      setPadding(0, dp(4), 0, dp(24))
+                  })
+
+                  status = TextView(this).apply {
+                      textSize = 16f
+                      setPadding(0, 0, 0, dp(16))
+                  }
+                  root.addView(status)
+
+                  root.addView(button("1. Permitir acesso às notificações") {
+                      startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                  })
+                  root.addView(button("2. Permitir exibir sobre outros apps") {
+                      startActivity(
+                          Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                      )
+                  })
+
+                  root.addView(slider("Distância do topo", "y", 0, 60, 4, " dp"))
+                  root.addView(slider("Tempo na tela", "seconds", 2, 10, 4, " s"))
+
+                  root.addView(button("Testar a ilha") {
+                      if (!Settings.canDrawOverlays(this)) {
+                          Toast.makeText(this, "Antes, faça o passo 2", Toast.LENGTH_SHORT).show()
+                      } else {
+                          IslandOverlay.get(this).show(
+                              "Ilha funcionando!",
+                              "Toque para fechar ou deslize para cima",
+                              packageManager.getApplicationIcon(packageName)
+                          )
+                      }
+                  })
+
+                  setContentView(ScrollView(this).apply { addView(root) })
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  val listener = Settings.Secure.getString(contentResolver, "enabled_notification_listeners")
+                      ?.contains(packageName) == true
+                  val overlay = Settings.canDrawOverlays(this)
+                  status.text = (if (listener) "✅" else "❌") + " Acesso às notificações\n" +
+                      (if (overlay) "✅" else "❌") + " Exibir sobre outros apps"
+              }
+
+              private fun button(label: String, onClick: () -> Unit) = Button(this).apply {
+                  text = label
+                  isAllCaps = false
+                  setOnClickListener { onClick() }
+              }
+
+              private fun slider(label: String, key: String, min: Int, max: Int, def: Int, unit: String): View {
+                  val prefs = getSharedPreferences("ilha", MODE_PRIVATE)
+                  val value = TextView(this)
+                  val bar = SeekBar(this)
+                  val current = prefs.getInt(key, def)
+                  value.text = "$label: $current$unit"
+                  bar.max = max - min
+                  bar.progress = current - min
+                  bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
+                          value.text = "$label: ${progress + min}$unit"
+                          prefs.edit().putInt(key, progress + min).apply()
+                      }
+
+                      override fun onStartTrackingTouch(seekBar: SeekBar) {}
+                      override fun onStopTrackingTouch(seekBar: SeekBar) {}
+                  })
+                  return LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(0, dp(16), 0, 0)
+                      addView(value)
+                      addView(bar)
+                  }
+              }
+          }
+          ILHA_EOF
+          cat > app/src/main/java/com/example/ilha/IslandOverlay.kt <<'ILHA_EOF'
+          package com.example.ilha
+
+          import android.animation.Animator
+          import android.animation.AnimatorListenerAdapter
+          import android.animation.ValueAnimator
+          import android.content.Context
+          import android.graphics.Outline
+          import android.graphics.PixelFormat
+          import android.graphics.Typeface
+          import android.graphics.drawable.Drawable
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Build
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.text.TextUtils
+          import android.util.TypedValue
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.ViewOutlineProvider
+          import android.view.WindowManager
+          import android.view.animation.AccelerateDecelerateInterpolator
+          import android.view.animation.OvershootInterpolator
+          import android.widget.FrameLayout
+          import android.widget.ImageView
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import kotlin.math.abs
+
+          /**
+           * A "ilha": uma pílula preta no topo da tela que se expande quando chega
+           * uma notificação e volta ao tamanho pequeno depois de alguns segundos.
+           */
+          class IslandOverlay private constructor(private val ctx: Context) {
+
+              companion object {
+                  @Volatile
+                  private var instance: IslandOverlay? = null
+
+                  fun get(context: Context): IslandOverlay =
+                      instance ?: synchronized(this) {
+                          instance ?: IslandOverlay(context.applicationContext).also { instance = it }
+                      }
+              }
+
+              private val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+              private val handler = Handler(Looper.getMainLooper())
+              private val prefs = ctx.getSharedPreferences("ilha", Context.MODE_PRIVATE)
+              private val density = ctx.resources.displayMetrics.density
+
+              private fun dp(v: Int) = (v * density).toInt()
+
+              // Views da ilha
+              private val container = FrameLayout(ctx)
+              private val pill = LinearLayout(ctx)
+              private val icon = ImageView(ctx)
+              private val texts = LinearLayout(ctx)
+              private val title = TextView(ctx)
+              private val body = TextView(ctx)
+
+              // Tamanhos: pequena (só a pílula) e expandida (com o conteúdo)
+              private val compactW = dp(110)
+              private val compactH = dp(34)
+              private val fullH = dp(74)
+              private var fullW = dp(340)
+
+              private var progress = 0f // 0 = pequena, 1 = expandida
+              private var attached = false
+              private var animator: ValueAnimator? = null
+              private var onTap: (() -> Unit)? = null
+              private val hideTask = Runnable { collapse() }
+
+              init {
+                  pill.orientation = LinearLayout.HORIZONTAL
+                  pill.gravity = Gravity.CENTER_VERTICAL
+                  pill.setPadding(dp(14), 0, dp(18), 0)
+                  pill.background = GradientDrawable().apply {
+                      setColor(0xFF000000.toInt())
+                      cornerRadius = dp(40).toFloat()
+                  }
+
+                  icon.layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+                  icon.scaleType = ImageView.ScaleType.CENTER_CROP
+                  icon.outlineProvider = object : ViewOutlineProvider() {
+                      override fun getOutline(view: View, outline: Outline) {
+                          outline.setRoundRect(0, 0, view.width, view.height, view.width / 2f)
+                      }
+                  }
+                  icon.clipToOutline = true
+
+                  texts.orientation = LinearLayout.VERTICAL
+                  texts.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                      .apply { marginStart = dp(12) }
+
+                  title.setTextColor(0xFFFFFFFF.toInt())
+                  title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                  title.setTypeface(null, Typeface.BOLD)
+                  body.setTextColor(0xFFB0B0B0.toInt())
+                  body.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                  for (t in listOf(title, body)) {
+                      t.maxLines = 1
+                      t.ellipsize = TextUtils.TruncateAt.END
+                      texts.addView(t)
+                  }
+
+                  pill.addView(icon)
+                  pill.addView(texts)
+                  container.addView(pill, FrameLayout.LayoutParams(compactW, compactH))
+
+                  // Toque = abre a notificação. Deslizar para cima = fecha.
+                  var downY = 0f
+                  pill.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> downY = e.rawY
+                          MotionEvent.ACTION_UP -> {
+                              if (abs(downY - e.rawY) < dp(24)) onTap?.invoke()
+                              dismiss()
+                          }
+                      }
+                      true
+                  }
+              }
+
+              /** Mostra a ilha com uma notificação. Se já estiver aberta, só troca o conteúdo. */
+              fun show(titleText: CharSequence?, bodyText: CharSequence?, image: Drawable?, tap: (() -> Unit)? = null) {
+                  handler.post {
+                      if (!Settings.canDrawOverlays(ctx)) return@post
+
+                      title.text = titleText
+                      body.text = bodyText
+                      body.visibility = if (bodyText.isNullOrBlank()) View.GONE else View.VISIBLE
+                      icon.setImageDrawable(image)
+                      onTap = tap
+
+                      handler.removeCallbacks(hideTask)
+                      container.animate().cancel()
+                      container.alpha = 1f
+                      fullW = minOf(dp(340), ctx.resources.displayMetrics.widthPixels - dp(24))
+
+                      if (!attached) {
+                          applyProgress(0f)
+                          try {
+                              wm.addView(container, windowParams())
+                              attached = true
+                          } catch (e: Exception) {
+                              return@post
+                          }
+                      }
+                      animateTo(1f)
+                      handler.postDelayed(hideTask, prefs.getInt("seconds", 4) * 1000L)
+                  }
+              }
+
+              private fun windowParams() = WindowManager.LayoutParams(
+                  WindowManager.LayoutParams.WRAP_CONTENT,
+                  WindowManager.LayoutParams.WRAP_CONTENT,
+                  WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                  WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                      WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                      WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                      WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                  PixelFormat.TRANSLUCENT
+              ).apply {
+                  gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                  y = dp(prefs.getInt("y", 4)) // distância do topo, ajustável no app
+                  if (Build.VERSION.SDK_INT >= 28) {
+                      layoutInDisplayCutoutMode =
+                          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                  }
+              }
+
+              private fun applyProgress(p: Float) {
+                  progress = p.coerceAtLeast(0f)
+                  val lp = pill.layoutParams
+                  lp.width = (compactW + (fullW - compactW) * progress).toInt()
+                  lp.height = (compactH + (fullH - compactH) * progress).toInt()
+                  pill.layoutParams = lp
+                  val a = ((progress - 0.4f) / 0.6f).coerceIn(0f, 1f)
+                  icon.alpha = a
+                  texts.alpha = a
+              }
+
+              private fun animateTo(target: Float, onDone: (() -> Unit)? = null) {
+                  animator?.cancel()
+                  val expanding = target > progress
+                  var cancelled = false
+                  animator = ValueAnimator.ofFloat(progress, target).apply {
+                      duration = if (expanding) 420L else 260L
+                      interpolator = if (expanding) OvershootInterpolator(1.2f) else AccelerateDecelerateInterpolator()
+                      addUpdateListener { applyProgress(it.animatedValue as Float) }
+                      addListener(object : AnimatorListenerAdapter() {
+                          override fun onAnimationCancel(animation: Animator) {
+                              cancelled = true
+                          }
+
+                          override fun onAnimationEnd(animation: Animator) {
+                              if (!cancelled) onDone?.invoke()
+                          }
+                      })
+                      start()
+                  }
+              }
+
+              private fun collapse() {
+                  animateTo(0f) {
+                      container.animate().alpha(0f).setDuration(150L).withEndAction { remove() }.start()
+                  }
+              }
+
+              private fun dismiss() {
+                  handler.removeCallbacks(hideTask)
+                  collapse()
+              }
+
+              private fun remove() {
+                  if (!attached) return
+                  try {
+                      wm.removeView(container)
+                  } catch (e: Exception) {
+                  }
+                  attached = false
+              }
+          }
+          ILHA_EOF
+
+      - name: Instalar Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Preparar o Android SDK
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Baixar o Gradle 8.9
+        run: |
+          wget -q https://services.gradle.org/distributions/gradle-8.9-bin.zip
+          unzip -q gradle-8.9-bin.zip
+
+      - name: Compilar o APK
+        run: ./gradle-8.9/bin/gradle --no-daemon --console=plain assembleDebug
+
+      - name: Guardar o APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ilha-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publicar em Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v${{ github.run_number }}-${{ github.run_attempt }}" app/build/outputs/apk/debug/app-debug.apk --repo "$GITHUB_REPOSITORY" --title "Ilha (build ${{ github.run_number }})" --notes "Baixe o app-debug.apk abaixo e instale no celular."
